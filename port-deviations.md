@@ -418,3 +418,35 @@ This is separate from `fallbackLastHeard`, the map of the fallback tier above. T
 The path ranking, the announce rebroadcast and what is saved to disk are unchanged. The cost is one small map entry for each announce, and one more thread while `Transport` runs.
 
 **Re-evaluation:** if upstream RNS starts to remember losing announces by interface, or adds a path change callback, move to that structure. If `reticulum-swift`'s `PathTable.record()` changes when it records a sighting, mirror it here, because both apps show the same list of links.
+
+### An interface can be disabled, and a disabled TCP client keeps its socket and its reader — `rns-interfaces/.../Interface.kt::setEnabled`, `::isEnabled`, `::isConnectionUp`, `InterfaceAdapter.kt::send`, `tcp/TCPClientInterface.kt::startReadLoop`, `::reconnect`, `::connect`, `::onNetworkChanged`, `::teardown`, `::markDisconnected`, `::closeSocket`
+
+**Python reference:** none for the switch. An interface in python has one flag, `online`, and the interface sets it itself. `RNS/Interfaces/TCPInterface.py` is the reference for the socket. Its `read_loop` runs `while True` and ends only when `recv` returns no data or raises. It then sets `online` to `False` and calls `reconnect`. `reconnect` loops `while not self.online`, and starts a new `read_loop` thread after the loop. Checked on 2026-12-01 against upstream `master` at `f55c0c6ea6`. `read_loop` runs `while True` at line 367. It ends when `recv` returns no data, at lines 428–437, or raises, at lines 440–445. `reconnect` loops `while not self.online and not self.detached` at line 297, and starts a new `read_loop` thread after the loop, at lines 314–316. `connect` assigns a new `self.socket` at line 254 without closing the old one.
+
+**Category:** new feature.
+
+**Date:** 2026-12-01.
+
+**Tracking:** the switch has been in the fork since before 0.3.0, without an entry here. The TCP client part is fixed in 0.3.1.
+
+**Description:** `Interface.setEnabled(false)` takes an interface out of use without taking it down. `Interface.online` is then false, whatever the interface's own connection does. `Interface.processIncoming` drops what arrives, and `InterfaceAdapter.send` drops what `Transport` sends. `setEnabled(true)` puts the interface back in use. `detach` cannot do this, because it cannot be undone.
+
+The base class keeps two values. `connected` is the last value passed to `setOnline`. It is what python's `online` holds. `enabled` is the switch. `online` is true only when both are true. A subclass reads `connected` through the protected `isConnectionUp`.
+
+`TCPClientInterface` reads `isConnectionUp`, not `online`, wherever python reads `online` to decide about the socket. Those places are the read loop's condition, the reconnect loop's condition, the check before `reconnect` starts a read loop for the new socket, the check before it runs a deferred reconnect, and `onNetworkChanged`. So a disabled client keeps its socket and its reader. A connection that is lost while the client is disabled is made again, and the new socket gets a reader. `processOutgoing` still reads `online`, so a disabled client refuses a send.
+
+Until 0.3.1 these places read `online`. A client that was disabled ended its read loop at the next packet, and opened a second socket that got no reader. The first socket stayed open. After `setEnabled(true)` the client sent on the second socket and received nothing.
+
+`connect` closes the socket it replaces. Python drops its reference to the old socket object, and CPython closes a socket object once nothing refers to it. The JVM has no such step, so the close is written out. A reader or a writer that fails on a replaced socket does not end the new connection. `markDisconnected` and `teardown` compare the failed socket with the socket in use first. One lock, `connectionLock`, guards the socket in use together with the calls to `setOnline`. So the end of an old socket and the start of a new one cannot interleave.
+
+With the switch never used, `isConnectionUp` equals `online`. Two things still differ from 0.3.0 then. A reconnect closes the socket it replaces. A failure on a replaced socket no longer ends the new connection.
+
+**Re-evaluation:** if upstream RNS adds a way to disable a running interface, move to its semantics. Other interfaces of this fork still loop on `online` for their own connection, as the TCP client did before 0.3.1. None of them is disabled at run time today. Give each one the TCP client's fix before an embedder disables it:
+
+- `SppInterface`: its read loop, its reconnect loop and `onBluetoothStateChanged`.
+- `LocalClientInterface`: its read loop and its reconnect loop.
+- `TCPServerInterface`: its accept loop, and each spawned client's read loop, which detaches the client when it ends.
+- `LocalServerInterface`: its accept loop.
+- `PipeInterface`: its read loop.
+- `I2PInterfacePeer`: its read loop and its watchdog.
+- `BLEInterface` and `BLEPeerInterface`: their keepalive and cleanup loops.

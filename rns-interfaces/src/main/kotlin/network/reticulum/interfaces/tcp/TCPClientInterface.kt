@@ -26,6 +26,7 @@ import java.nio.channels.SocketChannel
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration.Companion.milliseconds
 import network.reticulum.common.RnsLog
 
 /**
@@ -124,7 +125,14 @@ class TCPClientInterface(
         PENDING,
     }
 
+    // The socket in use. It is written together with the connection's state, under
+    // connectionLock. Readers and writers compare it with the socket they hold, from other threads.
+    @Volatile
     private var socket: Socket? = null
+
+    // Guards socket together with setOnline. Without it, the end of an old socket and the start
+    // of a new one can interleave, and leave the interface connected with no socket.
+    private val connectionLock = Any()
     private val reconnectState = AtomicReference(ReconnectState.IDLE)
     private val neverConnected = AtomicBoolean(true)
 
@@ -167,6 +175,13 @@ class TCPClientInterface(
     private var connectJob: Job? = null
 
     internal var onConnectionPublishedForTest: (() -> Unit)? = null
+
+    /**
+     * The number of frames the deframer has passed on.
+     *
+     * It includes the frames that [processIncoming] then drops while the interface is disabled.
+     */
+    internal val framesReceivedForTest: Long get() = framesReceived.get()
 
     private data class EstablishedConnection(
         val socket: Socket,
@@ -238,8 +253,18 @@ class TCPClientInterface(
             // Get input stream immediately while we have the socket reference
             val inputStream = sock.getInputStream()
 
-            socket = sock
-            setOnline(true)
+            val replaced = synchronized(connectionLock) {
+                val previous = socket
+
+                socket = sock
+                setOnline(true)
+
+                previous
+            }
+
+            // A reconnect can run while the last socket is still open, after the server closed
+            // its side. Nothing reads that socket any more, so it is closed here.
+            replaced?.let { closeQuietly(it) }
             onConnectionPublishedForTest?.invoke()
             neverConnected.set(false)
 
@@ -296,8 +321,8 @@ class TCPClientInterface(
         var reconnectWasPending = false
         var attempts = 0
         try {
-            while (!online.value && !detached.get()) {
-                delay(RECONNECT_WAIT_MS)
+            while (!isConnectionUp && !detached.get()) {
+                delay(RECONNECT_WAIT_MS.milliseconds)
                 attempts++
 
                 // Python checks the configured limit after waiting and incrementing,
@@ -328,8 +353,10 @@ class TCPClientInterface(
             reconnectWasPending = releaseReconnectOwnership()
         }
 
+        // A socket that connected while the interface is disabled still needs its reader. Without
+        // one, nothing arrives after the interface is enabled again.
         connection?.let { established ->
-            if (ioScope.isActive && online.value && !detached.get()) {
+            if (ioScope.isActive && isConnectionUp && !detached.get()) {
                 startReadLoop(established.socket, established.inputStream)
             }
         }
@@ -340,7 +367,7 @@ class TCPClientInterface(
         if (
             reconnectWasPending &&
             ioScope.isActive &&
-            !online.value &&
+            !isConnectionUp &&
             !detached.get()
         ) {
             ioScope.launch { reconnect() }
@@ -392,7 +419,10 @@ class TCPClientInterface(
             val buffer = ByteArray(4096)
 
             try {
-                while (isActive && online.value && !detached.get()) {
+                // isConnectionUp, not online: a disabled interface keeps its socket, so its reader
+                // keeps running. processIncoming drops what arrives in the meantime. The reconnect
+                // and onNetworkChanged read isConnectionUp for the same reason.
+                while (isActive && isConnectionUp && !detached.get()) {
                     if (sock.isClosed || !sock.isConnected || sock.isInputShutdown) {
                         break
                     }
@@ -417,7 +447,7 @@ class TCPClientInterface(
                             debugLog("  socket state: isConnected=${sock.isConnected}, isClosed=${sock.isClosed}")
                             debugLog("  socket state: isInputShutdown=${sock.isInputShutdown}, isOutputShutdown=${sock.isOutputShutdown}")
                         }
-                        setOnline(false)
+                        markDisconnected(sock)
                         break
                     }
                 }
@@ -438,7 +468,7 @@ class TCPClientInterface(
                     }
                 }
                 if (!detached.get()) {
-                    setOnline(false)
+                    markDisconnected(sock)
                 }
             }
 
@@ -461,7 +491,7 @@ class TCPClientInterface(
         if (!sock.isConnected || sock.isClosed || sock.isOutputShutdown) {
             val state = "isConnected=${sock.isConnected}, isClosed=${sock.isClosed}, isOutputShutdown=${sock.isOutputShutdown}"
             log("Socket not in valid state for write: $state")
-            teardown()
+            teardown(sock)
             throw IOException("Socket not in valid state for write: $state")
         }
 
@@ -495,7 +525,7 @@ class TCPClientInterface(
                     debugLog("  data size: ${framedData.size} bytes")
                     debugLog("  socket state: isConnected=${sock.isConnected}, isClosed=${sock.isClosed}")
                 }
-                teardown()
+                teardown(sock)
                 throw e
             }
 
@@ -520,7 +550,7 @@ class TCPClientInterface(
                 debugLog("  frames sent before error: ${framesSent.get()}")
                 debugLog("  frames received before error: ${framesReceived.get()}")
             }
-            teardown()
+            teardown(sock)
             throw e
         } finally {
             writeLock.unlock()
@@ -540,8 +570,8 @@ class TCPClientInterface(
     /**
      * Notify the interface that the network has changed.
      *
-     * This requests reconnection on the new network when the interface is
-     * offline and no reconnect owner is active. Call this when:
+     * This requests reconnection on the new network when the socket is
+     * not connected and no reconnect owner is active. Call this when:
      * - WiFi <-> cellular handoff occurs
      * - Network becomes available after being offline
      *
@@ -549,8 +579,8 @@ class TCPClientInterface(
     fun onNetworkChanged() {
         log("Network changed - requesting reconnection")
 
-        // If currently offline and not detached, trigger reconnection
-        if (!online.value && !detached.get() && reconnectState.get() == ReconnectState.IDLE) {
+        // If the socket is not connected and the interface is not detached, trigger reconnection.
+        if (!isConnectionUp && !detached.get() && reconnectState.get() == ReconnectState.IDLE) {
             ioScope.launch {
                 reconnect()
             }
@@ -567,13 +597,33 @@ class TCPClientInterface(
     }
 
     internal fun teardown() {
+        teardown(failed = null)
+    }
+
+    /**
+     * Ends the connection, closes its socket and starts a reconnect.
+     *
+     * It does nothing when [failed] is no longer the socket in use. A reconnect closes the socket
+     * it replaces, and a write on that old socket then fails. That failure says nothing about the
+     * new connection.
+     *
+     * @param failed the socket a write failed on. Null ends the connection whatever socket is in use.
+     */
+    private fun teardown(failed: Socket?) {
         if (DEBUG) {
             debugLog("Teardown called - transitioning to OFFLINE")
             debugLog("  frames sent: ${framesSent.get()}, frames received: ${framesReceived.get()}")
             debugLog("  detached: ${detached.get()}")
         }
-        setOnline(false)
-        closeSocket()
+
+        val ended = synchronized(connectionLock) {
+            if (failed != null && socket !== failed) return
+
+            setOnline(false)
+            takeSocket()
+        }
+
+        ended?.let { closeQuietly(it) }
 
         if (!detached.get()) {
             ioScope.launch {
@@ -583,12 +633,48 @@ class TCPClientInterface(
     }
 
     private fun closeSocket() {
+        val ended = synchronized(connectionLock) { takeSocket() }
+
+        ended?.let { closeQuietly(it) }
+    }
+
+    /**
+     * Clears the socket in use. The caller holds [connectionLock], and closes the socket after it
+     * has left the lock.
+     *
+     * @return the socket that was in use, or null when there was none.
+     */
+    private fun takeSocket(): Socket? {
+        val current = socket
+
+        socket = null
+
+        return current
+    }
+
+    private fun closeQuietly(sock: Socket) {
         try {
-            socket?.close()
+            sock.close()
         } catch (e: Exception) {
             // Ignore
         }
-        socket = null
+    }
+
+    /**
+     * Records that the connection over [sock] has ended.
+     *
+     * It does nothing when [sock] is no longer the socket in use. A reconnect closes the socket it
+     * replaces, and the reader of that old socket then fails. That failure says nothing about the
+     * new connection.
+     *
+     * @param sock the socket whose reader saw the connection end.
+     */
+    private fun markDisconnected(sock: Socket) {
+        synchronized(connectionLock) {
+            if (socket === sock) {
+                setOnline(false)
+            }
+        }
     }
 
     private fun log(message: String) {
