@@ -167,6 +167,49 @@ full entry is in `port-deviations.md`. Released as 0.3.0.
 
 ---
 
+## Interface: The Enabled Switch, and the TCP Client's Socket While Disabled
+
+**Python behavior** (`RNS/Interfaces/Interface.py`,
+`RNS/Interfaces/TCPInterface.py`):
+A python interface has one flag, `online`, and the interface sets it
+itself. Python has no way to take a running interface out of use and
+put it back. `TCPClientInterface.read_loop` ends only when the socket
+ends (lines 367 and 428–445). `reconnect` then loops while `online` is
+false (line 297), and starts a new read loop (lines 314–316). Checked
+on 2026-12-01 against upstream `master` at `f55c0c6ea6`.
+
+**Kotlin behavior** (`Interface.kt:setEnabled`, `isConnectionUp`,
+`TCPClientInterface.kt:startReadLoop`, `reconnect`, `connect`,
+`onNetworkChanged`):
+`Interface.setEnabled(false)` makes `online` false while the interface
+keeps its connection. Packets in and out are dropped. `setEnabled(true)`
+puts the interface back in use.
+
+- The base class keeps the connection's state apart from the switch. A
+  subclass reads it through `isConnectionUp`. It holds what python's
+  `online` holds.
+- `TCPClientInterface` decides about its socket from `isConnectionUp`. A
+  disabled client keeps its socket and its reader. A connection lost
+  while disabled is made again, and the new socket gets a reader.
+- `connect` closes the socket it replaces. A reader or a writer that
+  fails on a replaced socket does not end the new connection.
+
+**Why**: The app's developer screen switches a relay off and on to test
+the other links. Until 0.3.1 the client read `online` for its socket. A
+disabled client ended its reader at the next packet and opened a second
+socket with no reader. After it was enabled again it sent packets and
+received none, until the app restarted.
+
+**Risk**: Low. With the switch never used, `isConnectionUp` equals
+`online`. The client then differs from 0.3.0 in two things only. A
+reconnect closes the socket it replaces. A failure on a replaced socket
+no longer ends the new connection.
+
+**Resolution**: This is an intentional addition, not a workaround. The
+full entry is in `port-deviations.md`. Fixed in 0.3.1.
+
+---
+
 ## Conformance Test Status
 
 78 of 79 conformance tests pass (only `bz2_compress` differs due to

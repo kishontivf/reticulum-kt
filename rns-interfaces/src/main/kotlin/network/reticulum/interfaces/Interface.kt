@@ -192,6 +192,16 @@ abstract class Interface(
     private var connected = false
 
     /**
+     * Tells whether the interface's own connection is up.
+     *
+     * It is the last value passed to [setOnline]. [setEnabled] does not change it. A subclass reads
+     * it to decide about its own connection, such as whether to keep reading a socket or to
+     * reconnect. A subclass that reads [online] for this treats a disabled interface as a lost
+     * connection.
+     */
+    protected val isConnectionUp: Boolean get() = connected
+
+    /**
      * Whether this interface is administratively enabled.
      *
      * Separate from [online], and above it: [online] is what the interface reports about itself,

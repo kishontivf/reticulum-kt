@@ -8,7 +8,22 @@ java { withSourcesJar() }
 
 publishing {
     publications {
-        create<MavenPublication>("maven") { from(components["java"]) }
+        create<MavenPublication>("maven") {
+            from(components["java"])
+
+            // JitPack writes the repository's license into the POM it builds. A local publish has
+            // no such step, so the POM names the license itself. Without it, an app that checks
+            // the licenses of what it ships refuses a local snapshot.
+            pom {
+                licenses {
+                    license {
+                        name.set("Mozilla Public License 2.0")
+                        url.set("https://api.github.com/licenses/mpl-2.0")
+                        distribution.set("repo")
+                    }
+                }
+            }
+        }
     }
 }
 
