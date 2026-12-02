@@ -415,6 +415,8 @@ A destination's sightings are removed when its path is removed. That happens in 
 
 This is separate from `fallbackLastHeard`, the map of the fallback tier above. That map is keyed by interface name, holds a time only, and is pruned by age. The takeover rule reads it, and it is unchanged. reticulum-swift keeps both in one map.
 
+Since 0.3.2 `sendFallbackCopy` reads `lastHeardByInterface` too. See the entry "A second copy of a packet on a direct fallback interface" below.
+
 The path ranking, the announce rebroadcast and what is saved to disk are unchanged. The cost is one small map entry for each announce, and one more thread while `Transport` runs.
 
 **Re-evaluation:** if upstream RNS starts to remember losing announces by interface, or adds a path change callback, move to that structure. If `reticulum-swift`'s `PathTable.record()` changes when it records a sighting, mirror it here, because both apps show the same list of links.
@@ -450,3 +452,25 @@ With the switch never used, `isConnectionUp` equals `online`. Two things still d
 - `PipeInterface`: its read loop.
 - `I2PInterfacePeer`: its read loop and its watchdog.
 - `BLEInterface` and `BLEPeerInterface`: their keepalive and cleanup loops.
+
+### A second copy of a packet on a direct fallback interface — `rns-core/.../transport/Transport.kt::sendFallbackCopy`, `::isBestPathFallback`, `::isBestPathDirectOnFallback`
+
+**Python reference:** none. `RNS/Transport.py` sends a packet once, on the interface of the destination's path, or on every interface when there is no path.
+
+**Category:** new feature.
+
+**Date:** 2026-12-02.
+
+**Tracking:** `sendFallbackCopy` has been in the fork since the fallback tier, without an entry here. The hop count rule is new in 0.3.2. LXMF-kt's `LXMRouter` calls it after each opportunistic send.
+
+**Description:** `Transport.sendFallbackCopy(destinationHash, raw)` sends an already sent packet once more, on fallback interfaces (see the fallback tier entry above). A peer next to this device can have a path through a relay that does not deliver. The copy reaches it on the direct link, without waiting for failed sends to prove the path dead. The receiver drops the copy that arrives second, by its packet hash. Nothing in `Transport` calls it. With no fallback interface registered it does nothing.
+
+It sends nothing when the best path already runs over a fallback interface with a hop count of 1 or less. The packet went out on that link the first time.
+
+A fallback interface gets the copy only when the destination's last announce on it has a hop count of 1 or less, and arrived within `FALLBACK_COPY_HEARD_WITHIN` (120 s). It reads both from `lastHeardByInterface`, the record of the entry "Interfaces a destination was heard on" above. Until 0.3.2 it read `fallbackLastHeard`, which has no hop count. So it also sent the copy on an interface where the destination was heard only through a relay. An embedder can give each nearby peer an interface of its own, as intercom-kt does since 1.12.2. Such an interface leads to the relay alone. The copy has no transport id. A node forwards only a packet that names it as the transport, or one for a local client of a shared instance. So the relay dropped the copy, and it only cost radio time.
+
+`lastHeardByInterface` keeps one sighting for each interface, the last one. On an interface that several peers share, a relayed announce that arrives after the direct one replaces it, and the copy is not sent until the next direct announce. A destination's sightings are dropped with its path. A packet for a destination with no path goes out on every interface the first time, so it needs no copy.
+
+reticulum-swift's `sendFallbackCopy` differs. It sends nothing when the best path runs over a fallback interface at any hop count, or when the best path is direct on any interface. It does not read the hop count of the sighting.
+
+**Re-evaluation:** if `reticulum-swift`'s `sendFallbackCopy` gets a hop count rule, compare the two. If an embedder goes back to one fallback interface shared by all peers, the last-sighting rule above can hold back a copy that would arrive. Keep the time of the last direct announce for each interface then.

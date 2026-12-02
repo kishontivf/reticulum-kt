@@ -58,7 +58,8 @@ object TransportConstants {
 
     /**
      * How recently a destination must have announced on a carrier for a dual-dispatch copy to be
-     * worth sending over it. Matches the Swift build's `heardWithin` default.
+     * worth sending over it. Only an announce straight from the destination counts, not one a
+     * relay passed on. Matches the Swift build's `heardWithin` default.
      *
      * Two minutes rather than something tighter because a peer announces every thirty seconds or
      * so and a couple of missed announces is ordinary; the cost of being wrong is one duplicate
@@ -191,10 +192,11 @@ object TransportConstants {
     /**
      * Age (milliseconds) past which a per-interface last-heard record is pruned.
      *
-     * One hour is far above every window that reads the record — the 75 s takeover grace above and
-     * the ~120 s "peer nearby" window a dual-dispatch carrier copy would use — so pruning can never
-     * change a routing decision; it only bounds the map across a long session. Swift instead drops
-     * the records with the path row; age-based pruning keeps this fork's delta to one call site.
+     * One hour is far above the window that reads the record, the 75 s takeover grace above. So
+     * pruning can never change a routing decision. It only bounds the map across a long session.
+     * The carrier copy does not read this record. It reads `Transport.heardInterfaces`, which is
+     * dropped with the path. Swift drops these records with the path row. Pruning by age keeps
+     * this fork's delta to one call site.
      */
     const val FALLBACK_LAST_HEARD_MAX_AGE_MS = 60L * 60 * 1000
 

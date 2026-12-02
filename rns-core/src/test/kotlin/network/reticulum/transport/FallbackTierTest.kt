@@ -24,6 +24,7 @@ class FallbackTierTest {
     private val tcpOther = FallbackFakeInterface("tcpTest1", byteArrayOf(102), online = true)
     private val deadTcp = FallbackFakeInterface("deadTcpTest0", byteArrayOf(103), online = false)
     private val carrier = FallbackFakeInterface("fbTest0", byteArrayOf(104), online = true)
+    private val relayCarrier = FallbackFakeInterface("fbTest1", byteArrayOf(105), online = true)
 
     private lateinit var destination: ByteArray
 
@@ -45,7 +46,9 @@ class FallbackTierTest {
         Transport.registerInterface(tcpOther)
         Transport.registerInterface(deadTcp)
         Transport.registerInterface(carrier)
+        Transport.registerInterface(relayCarrier)
         Transport.setFallbackInterface(carrier.name)
+        Transport.setFallbackInterface(relayCarrier.name)
     }
 
     @AfterEach
@@ -53,19 +56,21 @@ class FallbackTierTest {
         Transport.expirePath(destination)
         Transport.setDestinationPinnedToFallback(destination, false)
         Transport.setFallbackInterface(carrier.name, isFallback = false)
+        Transport.setFallbackInterface(relayCarrier.name, isFallback = false)
         Transport.deregisterInterface(tcp)
         Transport.deregisterInterface(tcpOther)
         Transport.deregisterInterface(deadTcp)
         Transport.deregisterInterface(carrier)
+        Transport.deregisterInterface(relayCarrier)
     }
 
     @Test
-    fun `sendFallbackCopy should send a copy over a carrier the peer was heard on`() {
+    fun `sendFallbackCopy should send a copy over a carrier the peer was heard on directly`() {
         // given
         // The measured case: two phones one hop apart, the route pointing three hops away through
         // somebody else's relay, and every packet down it lost while the direct link sat idle.
         Transport.recordPathForTest(destination, tcp.hash)
-        Transport.setFallbackLastHeardForTest(destination, carrier.name, System.currentTimeMillis())
+        hear(on = carrier, hops = 1)
 
         // when
         Transport.sendFallbackCopy(destination, PACKET)
@@ -90,10 +95,25 @@ class FallbackTierTest {
     }
 
     @Test
+    fun `sendFallbackCopy should send nothing when the peer was heard on the carrier only through a relay`() {
+        // given
+        // The carrier leads to the relay alone. The relay drops a packet that does not name it as
+        // the transport, so the copy would only cost radio time.
+        Transport.recordPathForTest(destination, tcp.hash)
+        hear(on = carrier, hops = 2)
+
+        // when
+        Transport.sendFallbackCopy(destination, PACKET)
+
+        // then
+        assertTrue(carrier.sent.isEmpty())
+    }
+
+    @Test
     fun `sendFallbackCopy should send nothing when the route already runs directly over the carrier`() {
         // given
         Transport.recordPathForTest(destination, carrier.hash)
-        Transport.setFallbackLastHeardForTest(destination, carrier.name, System.currentTimeMillis())
+        hear(on = carrier, hops = 1)
 
         // when
         Transport.sendFallbackCopy(destination, PACKET)
@@ -104,33 +124,27 @@ class FallbackTierTest {
     }
 
     @Test
-    fun `sendFallbackCopy should still send a copy when the carrier route is relayed`() {
+    fun `sendFallbackCopy should send the copy only over the direct carrier when the route runs through a relay's carrier`() {
         // given
-        // The measured failure, and the one the hop check exists for: two phones one hop apart,
-        // with the route between them pointing three hops away through somebody else's relay
-        // because that announce arrived first. Every packet down it was lost for nineteen seconds
-        // while the direct link sat idle.
-        Transport.recordPathForTest(destination, carrier.hash, hops = 3)
-        Transport.setFallbackLastHeardForTest(destination, carrier.name, System.currentTimeMillis())
-
-        // then
-        assertFalse(
-            Transport.isBestPathDirectOnFallback(destination),
-            "a three-hop route is addressed to a relay, so a direct copy is a different packet",
-        )
+        // The route points three hops away through a relay's carrier, because that announce
+        // arrived first. The peer itself is one hop away on a carrier of its own.
+        Transport.recordPathForTest(destination, relayCarrier.hash, hops = 3)
+        hear(on = relayCarrier, hops = 3)
+        hear(on = carrier, hops = 1)
 
         // when
         Transport.sendFallbackCopy(destination, PACKET)
 
         // then
         assertEquals(1, carrier.sent.size)
+        assertTrue(relayCarrier.sent.isEmpty())
     }
 
     @Test
-    fun `sendFallbackCopy should send nothing when the peer was heard too long ago`() {
+    fun `sendFallbackCopy should send nothing when the peer was heard directly too long ago`() {
         // given
         Transport.recordPathForTest(destination, tcp.hash)
-        Transport.setFallbackLastHeardForTest(destination, carrier.name, System.currentTimeMillis() - STALE)
+        hear(on = carrier, hops = 1, at = System.currentTimeMillis() - STALE)
 
         // when
         Transport.sendFallbackCopy(destination, PACKET)
@@ -358,6 +372,24 @@ class FallbackTierTest {
 
         // then
         assertFalse(Transport.wasHeardOnInterface(destination, tcp.name, withinMs = Long.MAX_VALUE))
+    }
+
+    /**
+     * Records that an announce of the test's destination arrived on an interface.
+     *
+     * It writes both records that a real announce writes.
+     *
+     * @param on the interface the announce arrived on.
+     * @param hops the hop count of the announce. 1 is an announce straight from the destination.
+     * @param at when the announce arrived, in epoch milliseconds.
+     */
+    private fun hear(on: FallbackFakeInterface, hops: Int, at: Long = System.currentTimeMillis()) {
+        Transport.setFallbackLastHeardForTest(destination, on.name, at)
+        Transport.setHeardInterfaceForTest(
+            destinationHash = destination,
+            interfaceHash = on.hash,
+            sighting = InterfaceSighting(heardAtMs = at, hops = hops),
+        )
     }
 
     private fun arbitrate(candidate: InterfaceRef): Transport.FallbackArbitration =

@@ -1559,10 +1559,16 @@ object Transport {
     }
 
     /**
-     * Whether [destinationHash] was heard announcing on [interfaceName] within the last
-     * [withinMs] — that is, whether the peer is currently reachable over that specific interface.
-     * This is the read a dual-dispatch carrier copy would gate on, so a message is only duplicated
-     * onto a carrier whose far end is actually nearby.
+     * Tells whether an announce of a destination arrived on an interface a short time ago.
+     *
+     * It counts an announce that a relay passed on too. So it does not tell whether the
+     * destination itself is at the other end of the interface. [heardInterfaces] returns the hop
+     * count of each announce.
+     *
+     * @param destinationHash hash of the destination the announce is from.
+     * @param interfaceName name of the interface the announce arrived on.
+     * @param withinMs how long ago the announce may have arrived, in milliseconds.
+     * @return true when an announce of the destination arrived on the interface within [withinMs].
      */
     fun wasHeardOnInterface(destinationHash: ByteArray, interfaceName: String, withinMs: Long): Boolean {
         val at = fallbackLastHeard[destinationHash.toKey()]?.get(interfaceName) ?: return false
@@ -1610,25 +1616,33 @@ object Transport {
     }
 
     /**
-     * Sends [raw] a second time over every fallback carrier the destination was recently heard on,
-     * alongside whatever route it has already gone out by.
+     * Sends a packet a second time, on each fallback interface the destination was heard on directly.
      *
-     * **The route a destination has is not always a route that can deliver to it.** A peer within
-     * direct reach of a fallback carrier can still hold a multi-hop path through an unrelated
-     * relay, simply because that announce arrived first, and every packet sent down it is lost
-     * while the direct link sits idle. The path table cannot tell the difference: a relayed route
-     * is a valid route until something proves otherwise.
+     * The route to a destination does not always deliver. A peer next to this device can still
+     * have a route through a relay, because the relay's copy of its announce arrived first. The
+     * path table cannot tell that such a route fails. Proving it takes several failed sends, and
+     * each one waits a retry interval. So this function sends the same packet once more, on the
+     * direct link. The receiver drops the copy that arrives second, by its packet hash.
      *
-     * Waiting for that to be *proven* is the alternative, and it is too slow: the delivery-failure
-     * demotion needs several unproven attempts, and each attempt is a retry interval. Sending a
-     * duplicate the moment the peer is known to be nearby costs one packet on a link that is
-     * already up, and the receiver drops whichever copy arrives second on its packet hash — so the
-     * duplicate is free wherever it was not needed.
+     * An embedder can give each nearby peer a fallback interface of its own, as intercom-kt does.
+     * Then a copy sent on an interface reaches only the node at the other end of it. The copy has
+     * no transport id, and a node passes on only a packet that names it as the transport. So the
+     * copy is delivered only when the node at the other end is the destination itself.
      *
-     * Gated on both halves for that reason: only over a carrier the destination has actually
-     * announced on within [heardWithinMs], and never when the normal route is already that carrier.
+     * An interface gets the copy when the destination's last announce on it came straight from the
+     * destination. Such an announce has a hop count of [TransportConstants.DIRECT_HOPS] or less.
+     * An announce that a relay passed on has a higher count, and its interface gets no copy. The
+     * announce must also have arrived within [heardWithinMs]. [heardInterfaces] holds both values.
      *
-     * @param heardWithinMs how recently the peer must have been heard on a carrier to count as near.
+     * No interface gets a copy when the best path already runs directly over a fallback
+     * interface. The packet went out on that link the first time.
+     *
+     * The record of a destination's announces is dropped with its path. A packet for a destination
+     * with no path goes out on every interface the first time, so it needs no copy.
+     *
+     * @param destinationHash hash of the destination the packet is for.
+     * @param raw the packed packet, as it was sent the first time.
+     * @param heardWithinMs how long ago the destination's announce may have arrived, in milliseconds.
      */
     fun sendFallbackCopy(
         destinationHash: ByteArray,
@@ -1639,29 +1653,40 @@ object Transport {
 
         val destHex = destinationHash.toHexString()
 
-        // Only a *direct* carrier route makes the copy pointless. A multi-hop one on the same
-        // carrier is addressed to a relay — `hops > 1` puts the packet on the HEADER_2 transport
-        // branch — so a destination-addressed copy broadcast on the local link is a different
-        // packet reaching a different peer, not the same send twice. Skipping on the carrier alone
-        // would therefore suppress the copy in exactly the case it exists for.
+        // Only a direct route over a fallback interface makes the copy pointless. A route with
+        // more hops is addressed to a relay, as a HEADER_2 packet. The destination itself may
+        // still be at the other end of another fallback interface, so the check below runs.
         if (isBestPathDirectOnFallback(destinationHash)) {
             log("[DUAL] $destHex: skipped, the best path is already direct on a carrier")
 
             return
         }
 
+        val heard = heardInterfaces(destinationHash)
+        val now = System.currentTimeMillis()
+
         fallbackInterfaceNames.forEach { name ->
             val iface = interfaces.find { it.name == name } ?: return@forEach
+            val sighting = heard[iface.hash.toKey()]
 
-            if (!wasHeardOnInterface(destinationHash, name, heardWithinMs)) {
-                log("[DUAL] $destHex: $name skipped, the peer was not heard on it recently")
+            when {
+                sighting == null ->
+                    log("[DUAL] $destHex: $name skipped, the peer was not heard on it")
 
-                return@forEach
+                // The node at the other end is a relay, and a relay drops a packet that does not
+                // name it as the transport.
+                sighting.hops > TransportConstants.DIRECT_HOPS ->
+                    log("[DUAL] $destHex: $name skipped, the peer was heard on it through a relay (${sighting.hops} hops)")
+
+                now - sighting.heardAtMs > heardWithinMs ->
+                    log("[DUAL] $destHex: $name skipped, the peer was not heard on it recently")
+
+                else -> {
+                    log("[DUAL] $destHex: sending a carrier copy over $name (${raw.size} bytes)")
+
+                    transmit(iface, raw)
+                }
             }
-
-            log("[DUAL] $destHex: sending a carrier copy over $name (${raw.size} bytes)")
-
-            transmit(iface, raw)
         }
     }
 
@@ -4785,46 +4810,26 @@ object Transport {
             return
         }
 
-        // A HEADER_2 packet addressed to us as transport_id is relayed EXACTLY ONCE,
-        // by the general transport-relay block (Transport.py:1404-1510), which runs
-        // earlier in processInbound and gates on transport being enabled / a
-        // local-client flow. Python's DATA dispatch (Transport.py:2082-2160) only
-        // delivers locally — it never re-forwards. Re-forwarding here would both
-        // double-emit (the general block already sent it) and forward even when
-        // transport is disabled. Skip those packets; the reverse entry was already
-        // created by the general block (Transport.py:1495-1501).
-        val myHash = identity?.hash
-        if (packet.transportId != null && myHash != null && packet.transportId!!.contentEquals(myHash)) {
-            return
-        }
+        // A data packet for another node is never forwarded from here. Python's DATA
+        // dispatch (Transport.py:2082-2160) only delivers locally.
+        //
+        // The general transport block (Transport.py:1404-1510) is the one place that
+        // forwards such a packet. It runs earlier, in processInbound. It runs only
+        // while transport is enabled, or for a packet from a local client of a shared
+        // instance, for a local client, or on a link through a local client. It
+        // forwards only a packet whose transport_id is this node. It also creates the
+        // reverse entry for the proof (Transport.py:1495-1501). A HEADER_1 packet for
+        // a destination behind a local client gets this node's transport_id there
+        // first (Transport.py:1413-1414), so it is forwarded too.
+        //
+        // A forward for any destination in the path table used to be here. It did not
+        // check whether transport was enabled. So a node with transport disabled
+        // still passed on a HEADER_1 data packet for another node.
 
-        // Check if we have a path to forward this packet
-        val pathEntry = pathTable[packet.destinationHash.toKey()]
-        if (pathEntry != null) {
-            val outboundInterface = findInterfaceByHash(pathEntry.receivingInterfaceHash)
-            if (outboundInterface != null && !outboundInterface.hash.contentEquals(interfaceRef.hash)) {
-                log("Forwarding data packet for ${packet.destinationHash.toHexString()} via ${outboundInterface.name}")
-                transmit(outboundInterface, packet.raw ?: packet.pack())
-
-                // Create reverse entry for proof routing back to sender
-                // This is critical for shared instance clients to receive delivery proofs
-                val reverseEntry =
-                    ReverseEntry(
-                        receivingInterfaceHash = interfaceRef.hash,
-                        outboundInterfaceHash = outboundInterface.hash,
-                        timestamp = System.currentTimeMillis(),
-                    )
-                reverseTable[packet.truncatedHash.toKey()] = reverseEntry
-                log("Created reverse entry for proof routing: ${packet.truncatedHash.toHexString()} -> ${interfaceRef.name}")
-
-                return
-            }
-        }
-
-        // Link-table forwarding for in-transit data/proof packets now lives in
-        // processInbound() before the type dispatch (see forwardViaLinkTable),
-        // so PROOF packets on an active link get forwarded too. Prior to that
-        // move, this block sat here and RESOURCE_PRF was silently dropped on
+        // The link-table forwarding for in-transit data/proof packets is not here
+        // either. It lives in processInbound() before the type dispatch (see
+        // forwardViaLinkTable), so PROOF packets on an active link get forwarded
+        // too. While it was in this function, RESOURCE_PRF was silently dropped on
         // hub nodes because processProof doesn't carry a link_table lookup.
     }
 
@@ -5819,6 +5824,26 @@ object Transport {
         timestampMs: Long,
     ) {
         fallbackLastHeard.computeIfAbsent(destinationHash.toKey()) { ConcurrentHashMap() }[interfaceName] = timestampMs
+    }
+
+    /**
+     * Stores the last announce heard from a destination on an interface, so a test needs no announce.
+     *
+     * It replaces the earlier record for the same destination and interface. It does not call the
+     * route listeners.
+     *
+     * @param destinationHash hash of the destination the announce is from.
+     * @param interfaceHash hash of the interface the announce arrived on.
+     * @param sighting when the announce arrived, and its hop count.
+     */
+    internal fun setHeardInterfaceForTest(
+        destinationHash: ByteArray,
+        interfaceHash: ByteArray,
+        sighting: InterfaceSighting,
+    ) {
+        lastHeardByInterface.compute(destinationHash.toKey()) { _, heard ->
+            heard.orEmpty() + (interfaceHash.toKey() to sighting)
+        }
     }
 
     /**
